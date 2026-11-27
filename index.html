@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <title>Вход в Spotify для телевизора</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="bundle.css">
+  <style>
+    main { max-width: var(--container); margin: 0 auto; padding: var(--space-8) var(--space-4); }
+    @media (min-width: 640px) { main { padding: var(--space-8) var(--space-5); } }
+    .mark { display: inline-block; width: 8px; height: 8px; margin-right: var(--space-2); background: var(--accent); border-radius: var(--radius-sm); }
+    h1 { margin: var(--space-4) 0 0; font: 600 30px/36px var(--font-sans); letter-spacing: -0.02em; }
+    #detail { margin: var(--space-4) 0 0; max-width: var(--measure); }
+    #retry { margin-top: var(--space-6); }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <p class="t-label"><span class="mark"></span>Spotify · телевизор</p>
+    <h1 id="title">Передаю вход телевизору</h1>
+    <p class="body-lg t-muted" id="detail" aria-live="polite"></p>
+    <button class="t-btn t-btn--primary t-btn--lg" id="retry" type="button" hidden>Повторить</button>
+  </main>
+
+  <script>
+  // Страница-приёмник входа в Spotify. Spotify перенаправляет сюда телефон с параметрами code и state
+  // (или error и state). Страница публикует их в тему ntfy.sh, имя которой выводится из state:
+  // телевизор, показавший QR-код, слушает эту тему и сам меняет код на токены.
+  // Код без секрета телевизора (PKCE code_verifier) бесполезен, а секрет телевизор не покидает.
+  (function () {
+    "use strict";
+
+    var RELAY_URL = "https://ntfy.sh/";
+    var TOPIC_PREFIX = "ctvsp-";
+    var TOPIC_SALT = "claude-tv-spotify:";
+    var RELAY_TIMEOUT_MS = 15000;
+    // В тему уходят только значения такого вида: страница не пересылает произвольный текст.
+    var STATE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+    var CODE_PATTERN = /^[A-Za-z0-9_-]{16,1024}$/;
+    var ERROR_PATTERN = /^[a-z_]{1,40}$/;
+
+    var title = document.getElementById("title");
+    var detail = document.getElementById("detail");
+    var retry = document.getElementById("retry");
+
+    function show(titleText, detailText, canRetry) {
+      title.textContent = titleText;
+      detail.textContent = detailText;
+      retry.hidden = !canRetry;
+    }
+
+    function base64url(buffer) {
+      var bytes = new Uint8Array(buffer);
+      var binary = "";
+      for (var i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    // Имя темы — SHA-256 от state: страница не может писать в тему с произвольным именем.
+    function topicFor(state) {
+      var data = new TextEncoder().encode(TOPIC_SALT + state);
+      return crypto.subtle.digest("SHA-256", data).then(function (hash) {
+        return TOPIC_PREFIX + base64url(hash);
+      });
+    }
+
+    function publish(state, message) {
+      return topicFor(state).then(function (topic) {
+        var controller = window.AbortController ? new AbortController() : null;
+        if (controller) setTimeout(function () { controller.abort(); }, RELAY_TIMEOUT_MS);
+        return fetch(RELAY_URL + topic, {
+          method: "POST",
+          body: JSON.stringify(message),
+          referrerPolicy: "no-referrer",
+          signal: controller ? controller.signal : undefined
+        });
+      }).then(function (response) {
+        if (!response.ok) throw new Error("ntfy.sh ответил " + response.status);
+      });
+    }
+
+    var params = new URLSearchParams(location.search);
+    var state = params.get("state") || "";
+    var code = params.get("code") || "";
+    var error = params.get("error") || "";
+    // Код одноразовый: в адресной строке и истории браузера он не нужен.
+    if (history.replaceState) history.replaceState(null, "", location.pathname);
+
+    function relayCode() {
+      show("Передаю вход телевизору", "", false);
+      publish(state, { state: state, code: code }).then(function () {
+        show("Готово", "Вернись к телевизору: вход он закончит сам. Эту вкладку можно закрыть.", false);
+      }, function (reason) {
+        show("Не удалось передать вход телевизору",
+          "Нет связи с ntfy.sh (" + (reason && reason.message || "ошибка сети") + "). Проверь интернет на телефоне и повтори.", true);
+      });
+    }
+
+    retry.addEventListener("click", relayCode);
+
+    if (!window.crypto || !crypto.subtle || !window.fetch || !window.TextEncoder) {
+      show("Этот браузер не подходит", "Открой ссылку из QR-кода в Chrome или Safari.", false);
+    } else if (!STATE_PATTERN.test(state)) {
+      show("Эта страница открывается сама", "Она нужна в конце входа в Spotify по QR-коду с телевизора. Начни с кода на экране телевизора.", false);
+    } else if (error) {
+      var reason = ERROR_PATTERN.test(error) ? error : "unknown_error";
+      // Телевизор узнаёт об отказе сразу, а не по истечении ожидания; не дошло — он дождётся таймаута.
+      publish(state, { state: state, error: reason }).catch(function () {});
+      if (reason === "access_denied") {
+        show("Вход отменён", "Телевизор покажет новый код, когда попросишь его настроить Spotify ещё раз.", false);
+      } else {
+        show("Spotify не дал войти", "Ответ Spotify: " + reason + ". Попроси телевизор показать новый код и отсканируй его.", false);
+      }
+    } else if (!CODE_PATTERN.test(code)) {
+      show("Spotify не прислал код входа", "Попроси телевизор показать новый код и отсканируй его.", false);
+    } else {
+      relayCode();
+    }
+  })();
+  </script>
+</body>
+</html>
